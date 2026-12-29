@@ -1,0 +1,36 @@
+# Example hardened Docker Compose configuration for SplitGate.
+# Notes:
+# - Non-loopback proxy listeners (e.g. 0.0.0.0:1080 / 0.0.0.0:8080) require
+#   listen.allow_non_loopback=true AND listen.auth (use password_env).
+# - WireGuard inbound is optional (wg.enabled=true) and only needs 1 UDP port (51820/udp).
+# - Web UI (webui.enabled=true) is strictly loopback-only inside the container;
+#   do not expose it on 0.0.0.0 or to untrusted networks.
+
+services:
+  splitgate:
+    image: splitgate:0.1.0 # built locally from ../Dockerfile
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    ports:
+      - "127.0.0.1:1080:1080/tcp"
+      - "127.0.0.1:8080:8080/tcp"
+      # Uncomment when wg.enabled=true (requires 1 forwarded UDP port on router):
+      # - "51820:51820/udp"
+    environment:
+      # Provide proxy/upstream passwords via env rather than plaintext config.json:
+      SPLITGATE_PROXY_PASS: "${SPLITGATE_PROXY_PASS:-}"
+    volumes:
+      # Mount config directory containing config.json (0600), rules.txt, peers.json, wg_server.key
+      - ./config:/etc/splitgate:ro
+      # Mount writable state directory for splitgate.db (set storage.db_path=/var/lib/splitgate/splitgate.db)
+      - ./data:/var/lib/splitgate:rw
+    restart: unless-stopped

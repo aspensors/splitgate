@@ -1,0 +1,11 @@
+# SplitGate example rules
+# Priority: SSRF-guard -> block -> direct -> upstream -> rules.default_action
+#
+# Patterns:
+#   example.com        exact domain match
+#   *.example.net      matches example.net and all subdomains
+#   198.51.100.0/24    CIDR range (or single IP)
+
+# block ads.example.com
+# direct example.org
+# upstream *.example.net

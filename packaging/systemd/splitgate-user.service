@@ -1,0 +1,21 @@
+[Unit]
+Description=SplitGate split-tunnel gateway (user service)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/splitgate run --config %h/.config/splitgate/config.json
+Restart=on-failure
+RestartSec=3
+
+# Hardening (unprivileged user session; use ports >= 1024).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=%h/.config/splitgate
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=default.target

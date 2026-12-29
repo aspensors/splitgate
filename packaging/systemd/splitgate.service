@@ -1,0 +1,28 @@
+[Unit]
+Description=SplitGate split-tunnel gateway and traffic quota monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=splitgate
+Group=splitgate
+ExecStart=/usr/local/bin/splitgate run --config /etc/splitgate/config.json
+Restart=on-failure
+RestartSec=3
+
+# Hardening: run unprivileged with ports >= 1024 (e.g. 1080/8080/51820).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/splitgate
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
