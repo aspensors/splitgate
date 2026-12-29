@@ -1,0 +1,20 @@
+# Binaries and build outputs
+/splitgate
+/splitgate.exe
+dist/
+*.exe
+*.test
+*.out
+
+# Local runtime state and secrets
+config.json
+rules.txt
+peers.json
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.conf
+!examples/**
+.env
+.env.*
