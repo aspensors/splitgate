@@ -77,9 +77,17 @@ block 198.51.100.0/24
 
 ## systemd и rootless Docker
 
-- **systemd (системный юнит):** [packaging/systemd/splitgate.service](../packaging/systemd/splitgate.service) — непривилегированный пользователь `splitgate`, `NoNewPrivileges=true`, `ProtectSystem=strict`, `ReadWritePaths=/var/lib/splitgate`, пустой `CapabilityBoundingSet=` (используйте порты `>= 1024`).
+- **systemd (системный юнит):** [packaging/systemd/splitgate.service](../packaging/systemd/splitgate.service) — непривилегированный пользователь `splitgate`, `NoNewPrivileges=true`, `ProtectSystem=strict`, `ReadWritePaths=/var/lib/splitgate`, пустой `CapabilityBoundingSet=` (используйте порты `>= 1024`). Изменяемые файлы (`storage.db_path`, `rules.file`, `wg.peers_file`, `wg.server_private_key_file`) удобно держать в `/var/lib/splitgate/`, чтобы `/etc/splitgate` оставался read-only.
 - **systemd (user-юнит):** [packaging/systemd/splitgate-user.service](../packaging/systemd/splitgate-user.service) — использует `%h/.config/splitgate/config.json`.
 - **Docker / rootless Docker:** сборка через [Dockerfile](../Dockerfile) (`golang:1.27.5-alpine` → `alpine:3.22`, non-root `USER splitgate`) и пример [packaging/docker-compose.example.yml](../packaging/docker-compose.example.yml) (`read_only: true`, `no-new-privileges:true`, `cap_drop: ["ALL"]`, `tmpfs /tmp`).
+
+## Совместимость со сторонними клиентами
+
+- **Клиенты с локальным SOCKS5/HTTP-прокси** (например Happ, INCY, Cloudflare WARP в режиме Proxy `127.0.0.1:40000`) подключаются через `upstream.type: "socks5"` или `"http"` — поддерживается TCP; UDP/QUIC с WireGuard-пиров остаётся fail-closed.
+- **Стандартный WireGuard `.conf`** подключается через `upstream.type: "wireguard"` (TCP + UDP/QUIC); строгий парсер отклоняет нестандартные поля (`Reserved`, расширения AmneziaWG, `PostUp`/`PreDown`/`SaveConfig`).
+- **Пакетные перехватчики уровня ядра** (`nfqueue` / `WinDivert`) не интегрируются, так как у них нет прокси-порта и они противоречат модели single-binary без root, драйверов и правки фаервола.
+
+*Примечание:* опциональное поле `wg.peers_file` (по умолчанию `"peers.json"`, разрешается относительно каталога `config.json`) позволяет вынести `peers.json` в отдельный записываемый каталог (например `/var/lib/splitgate/peers.json`) при read-only `/etc/splitgate`.
 
 ## Ограничения и топологии
 

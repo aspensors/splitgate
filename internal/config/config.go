@@ -28,6 +28,7 @@ const (
 	DefaultWGListenAddr            = "0.0.0.0:51820"
 	DefaultWGTunnelCIDR            = "10.66.0.0/24"
 	DefaultWGServerKeyFile         = "wg_server.key"
+	DefaultWGPeersFile             = "peers.json"
 	DefaultWGUpstreamDNS           = "1.1.1.1:53"
 	DefaultWGMTU                   = 1420
 	DefaultWebUIAddr               = "127.0.0.1:0"
@@ -60,6 +61,7 @@ type WGConfig struct {
 	ListenAddr           string `json:"listen_addr"`
 	TunnelCIDR           string `json:"tunnel_cidr"`
 	ServerPrivateKeyFile string `json:"server_private_key_file"`
+	PeersFile            string `json:"peers_file,omitempty"`
 	UpstreamDNS          string `json:"upstream_dns"`
 	MTU                  int    `json:"mtu"`
 }
@@ -145,6 +147,7 @@ func DefaultConfig() *Config {
 			ListenAddr:           DefaultWGListenAddr,
 			TunnelCIDR:           DefaultWGTunnelCIDR,
 			ServerPrivateKeyFile: DefaultWGServerKeyFile,
+			PeersFile:            DefaultWGPeersFile,
 			UpstreamDNS:          DefaultWGUpstreamDNS,
 			MTU:                  DefaultWGMTU,
 		},
@@ -294,6 +297,12 @@ func (c *Config) applyDefaultsAndPaths(baseDir string) {
 	}
 	if !filepath.IsAbs(c.WG.ServerPrivateKeyFile) {
 		c.WG.ServerPrivateKeyFile = filepath.Join(baseDir, c.WG.ServerPrivateKeyFile)
+	}
+	if c.WG.PeersFile == "" {
+		c.WG.PeersFile = DefaultWGPeersFile
+	}
+	if !filepath.IsAbs(c.WG.PeersFile) {
+		c.WG.PeersFile = filepath.Join(baseDir, c.WG.PeersFile)
 	}
 	if c.WG.UpstreamDNS == "" {
 		c.WG.UpstreamDNS = DefaultWGUpstreamDNS

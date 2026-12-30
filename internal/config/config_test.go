@@ -185,3 +185,52 @@ func TestUpstreamWireGuardConfigValidation(t *testing.T) {
 		t.Fatalf("expected non-loopback webui rejection, got: %v", err)
 	}
 }
+
+func TestWGPeersFileDefaultsRelativeAndAbsolute(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Old config without wg.peers_file stays backward-compatible and defaults to <dir>/peers.json.
+	oldPath := filepath.Join(dir, "old.json")
+	if err := os.WriteFile(oldPath, []byte(`{"wg":{"enabled":false}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldCfg, _, err := Load(oldPath)
+	if err != nil {
+		t.Fatalf("load old config: %v", err)
+	}
+	wantDefault := filepath.Join(dir, DefaultWGPeersFile)
+	if oldCfg.WG.PeersFile != wantDefault {
+		t.Fatalf("default wg.peers_file = %q, want %q", oldCfg.WG.PeersFile, wantDefault)
+	}
+
+	// 2. Custom relative path resolves relative to config.json directory.
+	relPath := filepath.Join(dir, "rel.json")
+	if err := os.WriteFile(relPath, []byte(`{"wg":{"peers_file":"state/custom-peers.json"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	relCfg, _, err := Load(relPath)
+	if err != nil {
+		t.Fatalf("load relative peers_file config: %v", err)
+	}
+	wantRel := filepath.Join(dir, "state", "custom-peers.json")
+	if relCfg.WG.PeersFile != wantRel {
+		t.Fatalf("relative wg.peers_file = %q, want %q", relCfg.WG.PeersFile, wantRel)
+	}
+
+	// 3. Custom absolute path is preserved verbatim.
+	absDir := t.TempDir()
+	absPeers := filepath.Join(absDir, "peers.json")
+	absCfgPath := filepath.Join(dir, "abs.json")
+	cfg := DefaultConfig()
+	cfg.WG.PeersFile = absPeers
+	if err := Save(absCfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	absCfg, _, err := Load(absCfgPath)
+	if err != nil {
+		t.Fatalf("load absolute peers_file config: %v", err)
+	}
+	if absCfg.WG.PeersFile != absPeers {
+		t.Fatalf("absolute wg.peers_file = %q, want %q", absCfg.WG.PeersFile, absPeers)
+	}
+}

@@ -12,6 +12,10 @@ Restart=on-failure
 RestartSec=3
 
 # Hardening: run unprivileged with ports >= 1024 (e.g. 1080/8080/51820).
+# Keep mutable files (storage.db_path, rules.file, wg.peers_file,
+# wg.server_private_key_file) under /var/lib/splitgate/ so /etc/splitgate/config.json
+# stays read-only. If you keep those files in /etc/splitgate and edit them via the
+# Web UI or CLI, add /etc/splitgate to ReadWritePaths explicitly.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

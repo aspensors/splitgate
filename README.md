@@ -2,7 +2,7 @@
 
 Lightweight, single-binary **Go** (`CGO_ENABLED=0`) self-hosted split-tunnel proxy and traffic quota monitor.
 
-> **Version:** `v0.1.0` — local SOCKS5/HTTP proxy, userspace WireGuard inbound & outbound (`wireguard-go` + `gvisor/netstack`), UDP/QUIC over WireGuard upstream, peer CLI + QR, DNS IP→domain cache, passive TLS SNI peek, token-protected loopback Web UI, `splitgate doctor`, hardened systemd & Docker packaging.  
+> **Version:** `v0.1.1` — local SOCKS5/HTTP proxy, userspace WireGuard inbound & outbound (`wireguard-go` + `gvisor/netstack`), UDP/QUIC over WireGuard upstream, peer CLI + QR, DNS IP→domain cache, passive TLS SNI peek, token-protected loopback Web UI, `splitgate doctor`, hardened systemd & Docker packaging.  
 > Russian guide: [docs/GUIDE_RU.md](docs/GUIDE_RU.md) · Topologies: [docs/TOPOLOGIES.md](docs/TOPOLOGIES.md) / [docs/TOPOLOGIES_RU.md](docs/TOPOLOGIES_RU.md) · Changes: [CHANGELOG.md](CHANGELOG.md)
 
 ## Features (Stage 1)
@@ -80,9 +80,15 @@ Pass `--config /path/to/config.json` to keep multiple isolated configs.
 
 ## systemd & Rootless Docker
 
-- **systemd (system service):** copy [packaging/systemd/splitgate.service](packaging/systemd/splitgate.service) to `/etc/systemd/system/`, create user `splitgate`, place config in `/etc/splitgate/config.json` (`0600`) with `storage.db_path=/var/lib/splitgate/splitgate.db`, and use ports `>= 1024`.
+- **systemd (system service):** copy [packaging/systemd/splitgate.service](packaging/systemd/splitgate.service) to `/etc/systemd/system/`, create user `splitgate`, place config in `/etc/splitgate/config.json` (`0600`) with mutable files (`storage.db_path`, `rules.file`, `wg.peers_file`, `wg.server_private_key_file`) under `/var/lib/splitgate/` so `/etc/splitgate` stays read-only, and use ports `>= 1024`.
 - **systemd (user service):** copy [packaging/systemd/splitgate-user.service](packaging/systemd/splitgate-user.service) to `~/.config/systemd/user/`, configure `~/.config/splitgate/config.json`, then `systemctl --user enable --now splitgate-user.service`.
 - **Docker / rootless Docker:** build from [Dockerfile](Dockerfile) (`golang:1.27.5-alpine` → `alpine:3.22`, non-root `USER splitgate`) and adapt [packaging/docker-compose.example.yml](packaging/docker-compose.example.yml) (`read_only: true`, `no-new-privileges`, `cap_drop: ["ALL"]`, `tmpfs /tmp`).
+
+## Compatibility
+
+- **External clients exposing a local SOCKS5/HTTP proxy** (e.g. Happ, INCY, or Cloudflare WARP in Proxy mode on `127.0.0.1:40000`) work via `upstream.type: "socks5"` or `"http"`. TCP is supported; UDP/QUIC from WireGuard peers remains fail-closed.
+- **Standard WireGuard `.conf` files** work via `upstream.type: "wireguard"` for both TCP and UDP/QUIC. The strict parser rejects non-standard extensions (`Reserved`, AmneziaWG fields) and script directives (`PostUp`/`PreDown`/`SaveConfig`).
+- **Kernel-level packet interceptors** (`nfqueue` / `WinDivert`) are not integrated because they do not expose a proxy port and conflict with SplitGate's single-binary, unprivileged, driver-free model.
 
 ## Honest Limitations
 
@@ -108,7 +114,7 @@ Pass `--config /path/to/config.json` to keep multiple isolated configs.
 }
 ```
 
-To route selected rules through an existing local or remote SOCKS5/HTTP upstream, set `upstream.type` to `"socks5"` or `"http"`, set `upstream.address`, and add `upstream *.example.net` in `rules.txt`.
+To route selected rules through an existing local or remote SOCKS5/HTTP upstream, set `upstream.type` to `"socks5"` or `"http"`, set `upstream.address`, and add `upstream *.example.net` in `rules.txt`. Optional `wg.peers_file` (default `"peers.json"`, relative to `config.json`) lets you store peer state in a writable directory such as `/var/lib/splitgate/peers.json` when `/etc/splitgate` is mounted read-only.
 
 ## Release Status
 

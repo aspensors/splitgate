@@ -1,14 +1,18 @@
 # Example hardened Docker Compose configuration for SplitGate.
 # Notes:
-# - Non-loopback proxy listeners (e.g. 0.0.0.0:1080 / 0.0.0.0:8080) require
-#   listen.allow_non_loopback=true AND listen.auth (use password_env).
+# - For host port forwards "127.0.0.1:1080:1080/tcp" and "127.0.0.1:8080:8080/tcp"
+#   to work, SplitGate inside the container must listen on "0.0.0.0:1080" and
+#   "0.0.0.0:8080" with listen.allow_non_loopback=true AND listen.auth (via SPLITGATE_PROXY_PASS).
+# - To keep ./config:/etc/splitgate:ro read-only while using Web UI or WireGuard,
+#   point mutable paths in config.json to /var/lib/splitgate/
+#   (storage.db_path, rules.file, wg.peers_file, wg.server_private_key_file).
+# - Keep Web UI disabled by default in Docker (webui.enabled=false);
+#   webui.listen_addr is strictly loopback-only inside the container.
 # - WireGuard inbound is optional (wg.enabled=true) and only needs 1 UDP port (51820/udp).
-# - Web UI (webui.enabled=true) is strictly loopback-only inside the container;
-#   do not expose it on 0.0.0.0 or to untrusted networks.
 
 services:
   splitgate:
-    image: splitgate:0.1.0 # built locally from ../Dockerfile
+    image: splitgate:0.1.1 # built locally from ../Dockerfile
     build:
       context: ..
       dockerfile: Dockerfile
@@ -29,8 +33,8 @@ services:
       # Provide proxy/upstream passwords via env rather than plaintext config.json:
       SPLITGATE_PROXY_PASS: "${SPLITGATE_PROXY_PASS:-}"
     volumes:
-      # Mount config directory containing config.json (0600), rules.txt, peers.json, wg_server.key
+      # Mount read-only config directory (config.json, 0600)
       - ./config:/etc/splitgate:ro
-      # Mount writable state directory for splitgate.db (set storage.db_path=/var/lib/splitgate/splitgate.db)
+      # Mount writable state directory (db_path, rules.file, wg.peers_file, wg.server_private_key_file)
       - ./data:/var/lib/splitgate:rw
     restart: unless-stopped

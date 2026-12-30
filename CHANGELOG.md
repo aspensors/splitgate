@@ -2,6 +2,17 @@
 
 All notable changes to SplitGate are documented in this file.
 
+## [0.1.1] - 2026-12-30
+
+### Changed & Added
+- Added configurable `wg.peers_file` (default `"peers.json"`, resolved relative to `config.json`) in `WGConfig`, preserving backward compatibility with existing configs that omit `peers_file`.
+- Replaced hardcoded `peers.json` path lookups in `cmdRun`, `cmdPeerAdd`, `cmdPeerList`, and `cmdPeerRevoke` with `cfg.WG.PeersFile`.
+- Updated `splitgate doctor` to check `0600` permissions (on non-Windows) for `cfg.WG.PeersFile` when present (it may contain `preshared_key`).
+- Clarified read-only `/etc/splitgate` deployment in `packaging/systemd/splitgate.service` and container port-forwarding (`0.0.0.0` + `allow_non_loopback=true` + `listen.auth`), writable `/var/lib/splitgate/` paths, and loopback Web UI note in `packaging/docker-compose.example.yml`.
+- Bumped `Dockerfile` default `ARG VERSION=0.1.1` and `packaging/docker-compose.example.yml` image tag to `splitgate:0.1.1`.
+- Documented `wg.peers_file` and neutral third-party client compatibility notes in `README.md` and `docs/GUIDE_RU.md`.
+- Added unit tests covering `wg.peers_file` resolution/CLI paths and `doctor` behavior when `peers_file` is missing or in a separate directory.
+
 ## [0.1.0] - 2026-12-29
 
 Initial public release covering Stages 1–4.

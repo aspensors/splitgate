@@ -282,8 +282,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	var wgPeerCount int
 	var peerStore *peers.Store
 	if cfg.WG.Enabled || cfg.WebUI.Enabled {
-		peersPath := filepath.Join(filepath.Dir(cfgPath), "peers.json")
-		peerStore, err = peers.Open(peersPath, cfg.WG.TunnelCIDR)
+		peerStore, err = peers.Open(cfg.WG.PeersFile, cfg.WG.TunnelCIDR)
 		if err != nil {
 			logger.Printf("error: open peers store: %v", err)
 			return 1
@@ -660,8 +659,7 @@ func cmdPeerAdd(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	peersPath := filepath.Join(filepath.Dir(cfgPath), "peers.json")
-	st, err := peers.Open(peersPath, cfg.WG.TunnelCIDR)
+	st, err := peers.Open(cfg.WG.PeersFile, cfg.WG.TunnelCIDR)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -758,8 +756,7 @@ func cmdPeerList(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	peersPath := filepath.Join(filepath.Dir(cfgPath), "peers.json")
-	st, err := peers.Open(peersPath, cfg.WG.TunnelCIDR)
+	st, err := peers.Open(cfg.WG.PeersFile, cfg.WG.TunnelCIDR)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -828,8 +825,7 @@ func cmdPeerRevoke(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	peersPath := filepath.Join(filepath.Dir(cfgPath), "peers.json")
-	st, err := peers.Open(peersPath, cfg.WG.TunnelCIDR)
+	st, err := peers.Open(cfg.WG.PeersFile, cfg.WG.TunnelCIDR)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1

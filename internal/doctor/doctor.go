@@ -64,6 +64,9 @@ func Run(ctx context.Context, cfgPath string) *Report {
 	if cfg.WG.Enabled || fileExists(cfg.WG.ServerPrivateKeyFile) {
 		checkUnixPerm(rep, "permissions.wg_server_key", cfg.WG.ServerPrivateKeyFile)
 	}
+	if fileExists(cfg.WG.PeersFile) {
+		checkUnixPerm(rep, "permissions.wg_peers_file", cfg.WG.PeersFile)
+	}
 
 	guard, err := rules.NewSSRFGuard(cfg.SSRF.AllowPrivateCIDRs)
 	if err != nil {

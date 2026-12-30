@@ -148,3 +148,40 @@ func TestDoctorFailsOnBrokenRules(t *testing.T) {
 		t.Fatalf("expected rules FAIL, got: %+v ok=%v", chk, ok)
 	}
 }
+
+func TestDoctorHandlesMissingOrSeparatePeersFile(t *testing.T) {
+	cfgDir := t.TempDir()
+	stateDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	rulesPath := filepath.Join(cfgDir, "rules.txt")
+	customPeers := filepath.Join(stateDir, "peers.json")
+
+	if err := os.WriteFile(rulesPath, []byte("direct example.org\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Listen.SOCKS5 = "127.0.0.1:0"
+	cfg.Listen.HTTP = "127.0.0.1:0"
+	cfg.WG.PeersFile = customPeers
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing custom peers_file should not fail or create the file.
+	repMissing := Run(context.Background(), cfgPath)
+	if repMissing.HasFail {
+		t.Fatalf("expected no fail when wg.peers_file is missing, got: %+v", repMissing.Checks)
+	}
+	if _, err := os.Stat(customPeers); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("doctor must not create wg.peers_file when missing, err=%v", err)
+	}
+
+	// Existing custom peers_file in separate directory should also pass without fail.
+	if err := os.WriteFile(customPeers, []byte(`{"peers":[]}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repExists := Run(context.Background(), cfgPath)
+	if repExists.HasFail {
+		t.Fatalf("expected no fail when wg.peers_file exists in separate dir, got: %+v", repExists.Checks)
+	}
+}
