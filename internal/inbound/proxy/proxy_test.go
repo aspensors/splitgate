@@ -715,10 +715,17 @@ func TestServerMaxConnsSemaphore(t *testing.T) {
 		t.Fatalf("expected exactly 1 rate-limited max_conns=2 log line, got %d: %v", logCount, logs)
 	}
 
-	// Release held tunnels and verify the semaphore frees slots for new connections.
+	// Release held tunnels and wait deterministically until both semaphore slots are returned.
 	close(release)
 	for _, c := range held {
 		_ = c.Close()
+	}
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for len(srv.connSem) > 0 && time.Now().Before(waitDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := len(srv.connSem); got != 0 {
+		t.Fatalf("expected semaphore drained after closing held tunnels, got %d in use", got)
 	}
 	_, targetHost, targetPort := startEchoHTTPTarget(t, "recovered")
 	proxyURL, _ := url.Parse("http://" + srv.HTTPAddr())
