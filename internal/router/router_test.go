@@ -237,3 +237,99 @@ func TestDialResolvedUsesDstIPWhenUpstreamHasNoDNS(t *testing.T) {
 		t.Fatalf("expected hostname passed when HasDNS()==true, got %q", upWithDNS.lastHost)
 	}
 }
+
+func TestRelayStreamsBytesAndTriggersHardCapBeforeClose(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	matcher, err := rules.Parse([]byte("upstream stream.example.com\n"), rules.ActionDirect, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mtr, err := meter.New(ctx, nil, meter.Options{
+		LimitBytes:    100,
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtr, err := New(Options{
+		Matcher:        matcher,
+		Meter:          mtr,
+		Direct:         &stubDialer{},
+		Upstream:       &stubDialer{},
+		HardCap:        true,
+		RelayFlushFreq: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clientApp, clientProxy := net.Pipe()
+	remoteProxy, remoteApp := net.Pipe()
+
+	relayDone := make(chan struct {
+		rx, tx int64
+		err    error
+	}, 1)
+	go func() {
+		rx, tx, err := rtr.Relay(ctx, clientProxy, remoteProxy, "phone-1", rules.ActionUpstream, "stream.example.com")
+		relayDone <- struct {
+			rx, tx int64
+			err    error
+		}{rx: rx, tx: tx, err: err}
+	}()
+
+	// Send data in both directions while keeping both sockets open!
+	txData := []byte("012345678901234567890123456789012345678901234567890123456789") // 60 bytes
+	rxData := []byte("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567") // 60 bytes
+
+	readRemote := make(chan int, 1)
+	go func() {
+		buf := make([]byte, 128)
+		n, _ := remoteApp.Read(buf)
+		readRemote <- n
+	}()
+	if _, err := clientApp.Write(txData); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-readRemote; got != len(txData) {
+		t.Fatalf("remote read %d, want %d", got, len(txData))
+	}
+
+	readClient := make(chan int, 1)
+	go func() {
+		buf := make([]byte, 128)
+		n, _ := clientApp.Read(buf)
+		readClient <- n
+	}()
+	if _, err := remoteApp.Write(rxData); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-readClient; got != len(rxData) {
+		t.Fatalf("client read %d, want %d", got, len(rxData))
+	}
+
+	// Wait for periodic streaming flush WITHOUT closing either socket.
+	deadline := time.Now().Add(2 * time.Second)
+	for !mtr.IsHardCapExceeded() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !mtr.IsHardCapExceeded() {
+		t.Fatalf("expected hard_cap triggered while connection is still open, quota=%+v", mtr.QuotaStatus())
+	}
+	if used := mtr.QuotaStatus().UsedBytes; used != int64(len(txData)+len(rxData)) {
+		t.Fatalf("expected live used bytes = %d, got %d", len(txData)+len(rxData), used)
+	}
+
+	// Closing the sockets completes the relay without double-counting bytes.
+	_ = clientApp.Close()
+	_ = remoteApp.Close()
+	res := <-relayDone
+	if res.rx != int64(len(rxData)) || res.tx != int64(len(txData)) {
+		t.Fatalf("expected exact final totals rx=%d tx=%d, got rx=%d tx=%d err=%v", len(rxData), len(txData), res.rx, res.tx, res.err)
+	}
+	if used := mtr.QuotaStatus().UsedBytes; used != int64(len(txData)+len(rxData)) {
+		t.Fatalf("expected no double-counting after close (want %d), got %d", len(txData)+len(rxData), used)
+	}
+}

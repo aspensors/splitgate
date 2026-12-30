@@ -8,7 +8,7 @@ RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 
-ARG VERSION=0.1.1
+ARG VERSION=0.1.2
 ENV CGO_ENABLED=0
 RUN go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/splitgate ./cmd/splitgate
 

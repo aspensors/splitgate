@@ -1,14 +1,20 @@
 package wg
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -669,5 +675,259 @@ func TestDNSHandlerForwardSemaphoreReturnsSERVFAIL(t *testing.T) {
 	hdr, err := p.Start(resp)
 	if err != nil || hdr.RCode != dnsmessage.RCodeServerFailure {
 		t.Fatalf("expected SERVFAIL (RCodeServerFailure), got rcode=%v err=%v", hdr.RCode, err)
+	}
+}
+
+type testTargetDialer struct {
+	wantHost   string
+	targetAddr string
+	calls      atomic.Int32
+}
+
+func (d *testTargetDialer) DialContext(ctx context.Context, host string, _ int) (net.Conn, error) {
+	if host != d.wantHost {
+		return nil, fmt.Errorf("unexpected dialed host %q (want %q)", host, d.wantHost)
+	}
+	d.calls.Add(1)
+	return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", d.targetAddr)
+}
+
+func TestFullEncryptedWGTunnelEndToEnd(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	// Pick a free UDP port for the server WireGuard listener.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wgPort := pc.LocalAddr().(*net.UDPAddr).Port
+	_ = pc.Close()
+
+	// Local HTTP target reached via a synthetic non-loopback IP (203.0.113.10)
+	// because gVisor drops loopback destination addresses as Martian packets.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "wg-e2e-ok")
+	}))
+	defer ts.Close()
+	tsURL, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, httpPortStr, err := net.SplitHostPort(tsURL.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpPort, err := strconv.Atoi(httpPortStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syntheticIP := netip.MustParseAddr("203.0.113.10")
+
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "e2e.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	guard, err := rules.NewSSRFGuard([]string{"203.0.113.0/24"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	matcher, err := rules.Parse([]byte("block ads.example.com\n"), rules.ActionDirect, guard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mtr, err := meter.New(ctx, st, meter.Options{
+		FlushInterval: time.Hour,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	directDialer := &testTargetDialer{wantHost: syntheticIP.String(), targetAddr: tsURL.Host}
+	rtr, err := router.New(router.Options{
+		Matcher: matcher,
+		Meter:   mtr,
+		Direct:  directDialer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peerStore, err := peers.Open(filepath.Join(dir, "peers.json"), "10.66.0.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, clientPriv, err := peerStore.Add("phone-1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverPriv, serverPub, _, err := peers.LoadOrCreateServerPrivateKey(filepath.Join(dir, "wg.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fakeDNS := startFakeUpstreamDNS(t, syntheticIP.As4(), 60)
+	srv, err := New(Options{
+		ListenAddr:       fmt.Sprintf("127.0.0.1:%d", wgPort),
+		ServerPrivateKey: serverPriv,
+		UpstreamDNS:      fakeDNS,
+		MTU:              DefaultMTU,
+		Peers:            peerStore,
+		Router:           rtr,
+		DNSCache:         inspect.NewDNSCache(inspect.DNSCacheOptions{Now: func() time.Time { return now }}),
+		PeerSyncInterval: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("wg New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("wg Start: %v", err)
+	}
+
+	srvCtx, srvCancel := context.WithCancel(ctx)
+	srvDone := make(chan struct{})
+	go func() {
+		srv.Serve(srvCtx)
+		close(srvDone)
+	}()
+	defer func() {
+		srvCancel()
+		<-srvDone
+	}()
+
+	// Real encrypted WireGuard client (with PSK) connecting to wg.Server.
+	clientGuard, err := rules.NewSSRFGuard([]string{"10.66.0.1/32", "203.0.113.0/24"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wgClient, err := outbound.NewWireGuardDialer(ctx, peers.ClientConfig{
+		PrivateKey:          clientPriv,
+		Address:             p1.IP,
+		DNS:                 "10.66.0.1",
+		MTU:                 DefaultMTU,
+		ServerPublicKey:     serverPub,
+		PresharedKey:        p1.PresharedKey,
+		Endpoint:            fmt.Sprintf("127.0.0.1:%d", wgPort),
+		AllowedIPs:          "0.0.0.0/0",
+		PersistentKeepalive: 25,
+	}, clientGuard, 5*time.Second, nil)
+	if err != nil {
+		t.Fatalf("NewWireGuardDialer: %v", err)
+	}
+	defer func() { _ = wgClient.Close() }()
+
+	dnsTarget := netip.MustParseAddr("10.66.0.1")
+
+	// 1. Blocked domain DNS query -> NXDOMAIN.
+	dnsBlockConn, err := wgClient.DialUDPContext(ctx, dnsTarget, 53)
+	if err != nil {
+		t.Fatalf("dial tunnel DNS for block test: %v", err)
+	}
+	_ = dnsBlockConn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := dnsBlockConn.Write(buildDNSQuery(t, 101, "ads.example.com.", dnsmessage.TypeA)); err != nil {
+		_ = dnsBlockConn.Close()
+		t.Fatalf("write blocked DNS query: %v", err)
+	}
+	buf := make([]byte, 1500)
+	n, err := dnsBlockConn.Read(buf)
+	_ = dnsBlockConn.Close()
+	if err != nil {
+		t.Fatalf("read blocked DNS reply: %v", err)
+	}
+	var pBlock dnsmessage.Parser
+	hdrBlock, err := pBlock.Start(buf[:n])
+	if err != nil || hdrBlock.RCode != dnsmessage.RCodeNameError {
+		t.Fatalf("expected NXDOMAIN over encrypted WG tunnel, got rcode=%v err=%v", hdrBlock.RCode, err)
+	}
+
+	// 2. Allowed domain DNS query -> NOERROR returning syntheticIP (203.0.113.10).
+	dnsOKConn, err := wgClient.DialUDPContext(ctx, dnsTarget, 53)
+	if err != nil {
+		t.Fatalf("dial tunnel DNS for allow test: %v", err)
+	}
+	_ = dnsOKConn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := dnsOKConn.Write(buildDNSQuery(t, 102, "example.com.", dnsmessage.TypeA)); err != nil {
+		_ = dnsOKConn.Close()
+		t.Fatalf("write allowed DNS query: %v", err)
+	}
+	n, err = dnsOKConn.Read(buf)
+	_ = dnsOKConn.Close()
+	if err != nil {
+		t.Fatalf("read allowed DNS reply: %v", err)
+	}
+	var pOK dnsmessage.Parser
+	hdrOK, err := pOK.Start(buf[:n])
+	if err != nil || hdrOK.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("expected NOERROR over encrypted WG tunnel, got rcode=%v err=%v", hdrOK.RCode, err)
+	}
+	if err := pOK.SkipAllQuestions(); err != nil {
+		t.Fatal(err)
+	}
+	ah, err := pOK.AnswerHeader()
+	if err != nil || ah.Type != dnsmessage.TypeA {
+		t.Fatalf("expected A record answer, got hdr=%+v err=%v", ah, err)
+	}
+	ar, err := pOK.AResource()
+	if err != nil || ar.A != syntheticIP.As4() {
+		t.Fatalf("expected A=%s, got %v err=%v", syntheticIP, ar.A, err)
+	}
+
+	// 3. TCP HTTP GET to resolved IP through the encrypted WireGuard tunnel.
+	tcpConn, err := wgClient.DialContext(ctx, syntheticIP.String(), httpPort)
+	if err != nil {
+		t.Fatalf("tunnel TCP dial %s:%d: %v", syntheticIP, httpPort, err)
+	}
+	_ = tcpConn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprintf(tcpConn, "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"); err != nil {
+		_ = tcpConn.Close()
+		t.Fatalf("write HTTP GET: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(tcpConn), nil)
+	if err != nil {
+		_ = tcpConn.Close()
+		t.Fatalf("read HTTP response: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	_ = tcpConn.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || string(body) != "wg-e2e-ok" {
+		t.Fatalf("unexpected tunnel HTTP response: status=%d body=%q err=%v", resp.StatusCode, string(body), err)
+	}
+	if directDialer.calls.Load() != 1 {
+		t.Fatalf("expected direct dialer called once with pinned IP %s, got %d", syntheticIP, directDialer.calls.Load())
+	}
+
+	// 4. Close client & server, flush meter, verify SQLite per-peer stats for "phone-1".
+	_ = wgClient.Close()
+	srvCancel()
+	<-srvDone
+	if err := mtr.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	start, end := store.PeriodBounds(now, 1)
+	sum, err := st.Summary(ctx, start, end, "2026-12-30", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var phoneStat *store.PeerStat
+	for i := range sum.Peers {
+		if sum.Peers[i].Peer == "phone-1" {
+			phoneStat = &sum.Peers[i]
+			break
+		}
+	}
+	if phoneStat == nil {
+		t.Fatalf("missing phone-1 entry in SQLite summary peers: %+v", sum.Peers)
+	}
+	if phoneStat.Blocked < 1 {
+		t.Fatalf("expected phone-1 blocked >= 1, got %+v", phoneStat)
+	}
+	if phoneStat.Direct.Requests < 1 || phoneStat.Direct.RXBytes <= 0 || phoneStat.Direct.TXBytes <= 0 {
+		t.Fatalf("expected phone-1 direct rx/tx > 0 and requests >= 1, got %+v", phoneStat)
 	}
 }

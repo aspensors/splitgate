@@ -38,28 +38,33 @@ func (e *BlockedError) Unwrap() error {
 	return e.Err
 }
 
+// DefaultRelayFlushFreq controls how often active TCP/UDP relays flush rx/tx deltas to Meter.
+const DefaultRelayFlushFreq = 5 * time.Second
+
 // Options configures a Router.
 type Options struct {
-	Reloader  *rules.Reloader
-	Matcher   *rules.Matcher
-	Meter     *meter.Meter
-	Direct    outbound.Dialer
-	Upstream  outbound.Dialer
-	HardCap   bool
-	OnReload  func(count int, err error)
-	CheckFreq time.Duration
+	Reloader       *rules.Reloader
+	Matcher        *rules.Matcher
+	Meter          *meter.Meter
+	Direct         outbound.Dialer
+	Upstream       outbound.Dialer
+	HardCap        bool
+	OnReload       func(count int, err error)
+	CheckFreq      time.Duration
+	RelayFlushFreq time.Duration
 }
 
 // Router evaluates traffic policy, enforces hard quota caps, dials outbounds, and counts relayed bytes.
 type Router struct {
-	reloader  *rules.Reloader
-	matcher   *rules.Matcher
-	meter     *meter.Meter
-	direct    outbound.Dialer
-	upstream  outbound.Dialer
-	hardCap   bool
-	onReload  func(count int, err error)
-	checkFreq time.Duration
+	reloader       *rules.Reloader
+	matcher        *rules.Matcher
+	meter          *meter.Meter
+	direct         outbound.Dialer
+	upstream       outbound.Dialer
+	hardCap        bool
+	onReload       func(count int, err error)
+	checkFreq      time.Duration
+	relayFlushFreq time.Duration
 
 	lastReloadCheck atomic.Int64
 }
@@ -75,16 +80,29 @@ func New(opts Options) (*Router, error) {
 	if freq <= 0 {
 		freq = 2 * time.Second
 	}
+	flushFreq := opts.RelayFlushFreq
+	if flushFreq <= 0 {
+		flushFreq = DefaultRelayFlushFreq
+	}
 	return &Router{
-		reloader:  opts.Reloader,
-		matcher:   opts.Matcher,
-		meter:     opts.Meter,
-		direct:    opts.Direct,
-		upstream:  opts.Upstream,
-		hardCap:   opts.HardCap,
-		onReload:  opts.OnReload,
-		checkFreq: freq,
+		reloader:       opts.Reloader,
+		matcher:        opts.Matcher,
+		meter:          opts.Meter,
+		direct:         opts.Direct,
+		upstream:       opts.Upstream,
+		hardCap:        opts.HardCap,
+		onReload:       opts.OnReload,
+		checkFreq:      freq,
+		relayFlushFreq: flushFreq,
 	}, nil
+}
+
+// RelayFlushFreq returns the periodic rx/tx accounting flush interval for active relays.
+func (r *Router) RelayFlushFreq() time.Duration {
+	if r.relayFlushFreq <= 0 {
+		return DefaultRelayFlushFreq
+	}
+	return r.relayFlushFreq
 }
 
 func (r *Router) currentMatcher() *rules.Matcher {
@@ -257,7 +275,8 @@ func (r *Router) RecordFlow(peer string, route rules.Action, domain string, rx, 
 	}
 }
 
-// Relay bidirectionally copies bytes between client and remote and records exact rx/tx bytes.
+// Relay bidirectionally copies bytes between client and remote and streams rx/tx deltas to Meter.
+// requests=1 is recorded once on start; accumulated rx/tx bytes flush periodically and on close.
 // tx = bytes sent from client to remote; rx = bytes received from remote to client.
 func (r *Router) Relay(ctx context.Context, client, remote net.Conn, peer string, route rules.Action, domain string) (rx, tx int64, err error) {
 	stopCancel := context.AfterFunc(ctx, func() {
@@ -266,7 +285,39 @@ func (r *Router) Relay(ctx context.Context, client, remote net.Conn, peer string
 	})
 	defer stopCancel()
 
-	var rxBytes, txBytes atomic.Int64
+	normDomain := rules.NormalizeHost(domain)
+	if r.meter != nil {
+		r.meter.Add(peer, string(route), normDomain, 0, 0, 1)
+	}
+
+	var rxPending, txPending atomic.Int64
+	var rxTotal, txTotal atomic.Int64
+	flush := func() {
+		drx := rxPending.Swap(0)
+		dtx := txPending.Swap(0)
+		if drx > 0 || dtx > 0 {
+			rxTotal.Add(drx)
+			txTotal.Add(dtx)
+			r.RecordBytes(peer, route, normDomain, drx, dtx)
+		}
+	}
+
+	stopFlush := make(chan struct{})
+	flushDone := make(chan struct{})
+	go func() {
+		defer close(flushDone)
+		ticker := time.NewTicker(r.RelayFlushFreq())
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				flush()
+			case <-stopFlush:
+				return
+			}
+		}
+	}()
+
 	var wg sync.WaitGroup
 	var errMu sync.Mutex
 	var firstErr error
@@ -285,8 +336,7 @@ func (r *Router) Relay(ctx context.Context, client, remote net.Conn, peer string
 	// client -> remote (tx)
 	go func() {
 		defer wg.Done()
-		n, copyErr := io.Copy(remote, client)
-		txBytes.Add(n)
+		_, copyErr := io.Copy(&accountingWriter{w: remote, counter: &txPending}, client)
 		setErr(copyErr)
 		if !closeWrite(remote) {
 			_ = remote.Close()
@@ -295,8 +345,7 @@ func (r *Router) Relay(ctx context.Context, client, remote net.Conn, peer string
 	// remote -> client (rx)
 	go func() {
 		defer wg.Done()
-		n, copyErr := io.Copy(client, remote)
-		rxBytes.Add(n)
+		_, copyErr := io.Copy(&accountingWriter{w: client, counter: &rxPending}, remote)
 		setErr(copyErr)
 		if !closeWrite(client) {
 			_ = client.Close()
@@ -304,15 +353,26 @@ func (r *Router) Relay(ctx context.Context, client, remote net.Conn, peer string
 	}()
 
 	wg.Wait()
+	close(stopFlush)
+	<-flushDone
+	flush()
 	_ = remote.Close()
 	_ = client.Close()
 
-	rx = rxBytes.Load()
-	tx = txBytes.Load()
-	if r.meter != nil {
-		r.meter.Add(peer, string(route), rules.NormalizeHost(domain), rx, tx, 1)
+	return rxTotal.Load(), txTotal.Load(), firstErr
+}
+
+type accountingWriter struct {
+	w       io.Writer
+	counter *atomic.Int64
+}
+
+func (a *accountingWriter) Write(p []byte) (int, error) {
+	n, err := a.w.Write(p)
+	if n > 0 {
+		a.counter.Add(int64(n))
 	}
-	return rx, tx, firstErr
+	return n, err
 }
 
 // RecordBlocked increments the blocked request counter directly.

@@ -39,7 +39,10 @@ func newNetstackTUN(serverIP netip.Addr, mtu int) (*netstackTUN, error) {
 	opts := stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
-		HandleLocal:        true,
+		// Must stay false with SetPromiscuousMode(true): in gVisor ipv4.go:860-868,
+		// HandleLocal=true triggers AcquireAssignedAddress(srcIP, true) and drops
+		// 100% of incoming peer packets as InvalidSourceAddressesReceived.
+		HandleLocal: false,
 	}
 	s := stack.New(opts)
 	sack := tcpip.TCPSACKEnabled(true)

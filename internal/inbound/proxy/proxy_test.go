@@ -397,7 +397,7 @@ func assertWithinPercent(t *testing.T, label string, got, want int64, pct float6
 	}
 }
 
-func waitForDirectRequests(t *testing.T, mtr *meter.Meter, st *store.Store, want int64) store.SummaryReport {
+func waitForDirectRequests(t *testing.T, mtr *meter.Meter, st *store.Store, want, minRX, minTX int64) store.SummaryReport {
 	t.Helper()
 	today := time.Now().UTC().Format("2006-01-02")
 	start, end := store.PeriodBounds(time.Now().UTC(), 1)
@@ -410,11 +410,12 @@ func waitForDirectRequests(t *testing.T, mtr *meter.Meter, st *store.Store, want
 		if err != nil {
 			t.Fatal(err)
 		}
-		if sum.Direct.Requests >= want {
+		// Relay records requests=1 at start and flushes rx/tx deltas periodically and on close.
+		if sum.Direct.Requests >= want && sum.Direct.RXBytes >= minRX && sum.Direct.TXBytes >= minTX {
 			return *sum
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %d direct requests, got %+v", want, sum.Direct)
+			t.Fatalf("timed out waiting for direct req>=%d rx>=%d tx>=%d, got %+v", want, minRX, minTX, sum.Direct)
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
@@ -460,6 +461,7 @@ func TestPlainHTTPPostAndCONNECTByteAccuracy(t *testing.T) {
 	}
 	gotResp, err := io.ReadAll(httpResp.Body)
 	_ = httpResp.Body.Close()
+	client.CloseIdleConnections()
 	if err != nil || !bytes.Equal(gotResp, respBody) {
 		t.Fatalf("POST response mismatch: len=%d err=%v", len(gotResp), err)
 	}
@@ -467,7 +469,7 @@ func TestPlainHTTPPostAndCONNECTByteAccuracy(t *testing.T) {
 		t.Fatalf("POST body truncated or corrupted: got %d bytes, match=%v", gotBodyLen.Load(), bodyMatched.Load())
 	}
 
-	sumHTTP := waitForDirectRequests(t, mtrHTTP, stHTTP, 1)
+	sumHTTP := waitForDirectRequests(t, mtrHTTP, stHTTP, 1, int64(len(respBody)), int64(len(reqBody)))
 	assertWithinPercent(t, "plain HTTP POST tx", sumHTTP.Direct.TXBytes, httpCountLn.rx.Load(), 2.0)
 	assertWithinPercent(t, "plain HTTP POST rx", sumHTTP.Direct.RXBytes, httpCountLn.tx.Load(), 2.0)
 
@@ -545,7 +547,7 @@ func TestPlainHTTPPostAndCONNECTByteAccuracy(t *testing.T) {
 		t.Fatalf("CONNECT client got %d bytes, want %d bytes", len(gotTunnelRX), len(rxPayload))
 	}
 
-	sumConn := waitForDirectRequests(t, mtrConn, stConn, 1)
+	sumConn := waitForDirectRequests(t, mtrConn, stConn, 1, int64(len(rxPayload)), int64(len(txPayload)))
 	assertWithinPercent(t, "CONNECT tx", sumConn.Direct.TXBytes, int64(len(txPayload)), 2.0)
 	assertWithinPercent(t, "CONNECT rx", sumConn.Direct.RXBytes, int64(len(rxPayload)), 2.0)
 	assertWithinPercent(t, "CONNECT tx vs target", sumConn.Direct.TXBytes, tcpCountLn.rx.Load(), 2.0)

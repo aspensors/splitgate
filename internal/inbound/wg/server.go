@@ -592,7 +592,33 @@ func (s *Server) relayUDP(ctx context.Context, clientUDP net.Conn, peer peers.Pe
 	})
 	defer stop()
 
-	var rxBytes, txBytes atomic.Int64
+	// Record requests=1 once; flush accumulated rx/tx deltas periodically and finally on close.
+	s.opts.Router.RecordFlow(peer.Name, dec.Action, domain, 0, 0)
+
+	var rxPending, txPending atomic.Int64
+	flush := func() {
+		drx := rxPending.Swap(0)
+		dtx := txPending.Swap(0)
+		if drx > 0 || dtx > 0 {
+			s.opts.Router.RecordBytes(peer.Name, dec.Action, domain, drx, dtx)
+		}
+	}
+	stopFlush := make(chan struct{})
+	flushDone := make(chan struct{})
+	go func() {
+		defer close(flushDone)
+		ticker := time.NewTicker(s.opts.Router.RelayFlushFreq())
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				flush()
+			case <-stopFlush:
+				return
+			}
+		}
+	}()
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
@@ -605,7 +631,9 @@ func (s *Server) relayUDP(ctx context.Context, clientUDP net.Conn, peer peers.Pe
 			n, rerr := clientUDP.Read(buf)
 			if n > 0 {
 				w, werr := remote.Write(buf[:n])
-				txBytes.Add(int64(w))
+				if w > 0 {
+					txPending.Add(int64(w))
+				}
 				if werr != nil {
 					break
 				}
@@ -626,7 +654,9 @@ func (s *Server) relayUDP(ctx context.Context, clientUDP net.Conn, peer peers.Pe
 			n, rerr := remote.Read(buf)
 			if n > 0 {
 				w, werr := clientUDP.Write(buf[:n])
-				rxBytes.Add(int64(w))
+				if w > 0 {
+					rxPending.Add(int64(w))
+				}
 				if werr != nil {
 					break
 				}
@@ -639,7 +669,9 @@ func (s *Server) relayUDP(ctx context.Context, clientUDP net.Conn, peer peers.Pe
 	}()
 
 	wg.Wait()
-	s.opts.Router.RecordFlow(peer.Name, dec.Action, domain, rxBytes.Load(), txBytes.Load())
+	close(stopFlush)
+	<-flushDone
+	flush()
 }
 
 func (s *Server) logRateLimited(key, msg string) {

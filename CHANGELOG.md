@@ -2,6 +2,16 @@
 
 All notable changes to SplitGate are documented in this file.
 
+## [0.1.2] - 2026-12-30
+
+### Fixed
+- **WireGuard inbound packet drop (`internal/inbound/wg/tun.go`)**: changed gVisor `stack.Options.HandleLocal` from `true` to `false`. With `HandleLocal: true` and `SetPromiscuousMode(true)`, gVisor calls `AcquireAssignedAddress(srcIP, true)` and drops 100% of incoming peer packets as `InvalidSourceAddressesReceived`.
+- **Streaming `rx`/`tx` accounting for long-lived connections (`internal/router/router.go`, `internal/inbound/wg/server.go`)**: both TCP `Relay` and UDP `relayUDP` now record `requests=1` once and flush accumulated `rx`/`tx` byte deltas (`atomic.Int64.Swap(0)` via `RecordBytes`) periodically (`DefaultRelayFlushFreq = 5s`, configurable via `router.Options.RelayFlushFreq`) and once on close, so quota usage and `hard_cap` update while streams are still open.
+
+### Tests
+- Added `TestFullEncryptedWGTunnelEndToEnd` verifying a real encrypted WireGuard tunnel (with PSK) between `outbound.WireGuardDialer` and `wg.Server` for blocked DNS (`NXDOMAIN`), allowed DNS (`NOERROR`), TCP HTTP GET (`200 OK`), and per-peer SQLite accounting (`peer="phone-1"`).
+- Added `TestRelayStreamsBytesAndTriggersHardCapBeforeClose` confirming live byte flushing and `hard_cap` enforcement before a long-lived connection closes.
+
 ## [0.1.1] - 2026-12-30
 
 ### Changed & Added

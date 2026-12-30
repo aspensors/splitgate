@@ -12,7 +12,7 @@
 
 services:
   splitgate:
-    image: splitgate:0.1.1 # built locally from ../Dockerfile
+    image: splitgate:0.1.2 # built locally from ../Dockerfile
     build:
       context: ..
       dockerfile: Dockerfile
