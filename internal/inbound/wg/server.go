@@ -71,8 +71,10 @@ type Server struct {
 	syncInterval      time.Duration
 	dns               *DNSHandler
 
-	tunDev *netstackTUN
-	wgDev  *device.Device
+	tunDev    *netstackTUN
+	wgDev     *device.Device
+	runCtx    context.Context
+	runCancel context.CancelFunc
 
 	peerStateMu sync.Mutex
 	applied     map[string]appliedPeer // keyed by base64 public key
@@ -145,13 +147,34 @@ func New(opts Options) (*Server, error) {
 	}, nil
 }
 
-// Start creates the gVisor netstack TUN, configures the userspace WireGuard device, and opens the UDP listener.
+// Start creates the gVisor netstack TUN, attaches TCP/UDP forwarders before any peer
+// goroutines start, configures the userspace WireGuard device, and opens the UDP listener.
 func (s *Server) Start() error {
 	tunDev, err := newNetstackTUN(s.serverIP, s.opts.MTU)
 	if err != nil {
 		return err
 	}
 	s.tunDev = tunDev
+	s.runCtx, s.runCancel = context.WithCancel(context.Background())
+
+	// Register transport protocol handlers before starting WireGuard peer goroutines
+	// to avoid racing packet delivery against handler registration in Serve().
+	tcpFwd := tcp.NewForwarder(s.tunDev.stack, tcpRcvWnd, maxTCPInFlight, func(r *tcp.ForwarderRequest) {
+		s.handleTCPForward(s.runCtx, r)
+	})
+	s.tunDev.stack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
+
+	udpFwd := udp.NewForwarder(s.tunDev.stack, func(r *udp.ForwarderRequest) {
+		s.handleUDPForward(s.runCtx, r)
+	})
+	s.tunDev.stack.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+		// Drop traffic from unknown/revoked peers before udp.Forwarder clones the packet.
+		srcIP := tcpipAddrToNetip(id.RemoteAddress)
+		if _, ok := s.opts.Peers.LookupByIP(srcIP); !ok {
+			return true
+		}
+		return udpFwd.HandlePacket(id, pkt)
+	})
 
 	wgLogger := &device.Logger{
 		Verbosef: func(string, ...any) {},
@@ -187,25 +210,8 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Serve attaches TCP/UDP forwarders to netstack and runs live peer synchronization until ctx is canceled.
+// Serve runs live peer synchronization until ctx is canceled, then shuts down cleanly.
 func (s *Server) Serve(ctx context.Context) {
-	tcpFwd := tcp.NewForwarder(s.tunDev.stack, tcpRcvWnd, maxTCPInFlight, func(r *tcp.ForwarderRequest) {
-		s.handleTCPForward(ctx, r)
-	})
-	s.tunDev.stack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
-
-	udpFwd := udp.NewForwarder(s.tunDev.stack, func(r *udp.ForwarderRequest) {
-		s.handleUDPForward(ctx, r)
-	})
-	s.tunDev.stack.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
-		// Drop traffic from unknown/revoked peers before udp.Forwarder clones the packet.
-		srcIP := tcpipAddrToNetip(id.RemoteAddress)
-		if _, ok := s.opts.Peers.LookupByIP(srcIP); !ok {
-			return true
-		}
-		return udpFwd.HandlePacket(id, pkt)
-	})
-
 	ticker := time.NewTicker(s.syncInterval)
 	defer ticker.Stop()
 
@@ -230,6 +236,9 @@ loop:
 }
 
 func (s *Server) closeResources() {
+	if s.runCancel != nil {
+		s.runCancel()
+	}
 	s.streamsMu.Lock()
 	var closers []io.Closer
 	for _, m := range s.peerConns {
